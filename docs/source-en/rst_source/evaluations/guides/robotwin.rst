@@ -170,24 +170,24 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       **3. Evaluate**
 
+      The eval config already points at the model files from the download steps and at the LingbotVLA 2.0 files under ``.venv``; override ``rollout.model`` when they live elsewhere. Point ``env.eval.assets_path`` at the RoboTwin checkout:
+
       .. code-block:: bash
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-         export ROBOTWIN_ASSETS_PATH="${ROBOTWIN_PATH}"
          rlinf eval robotwin_click_bell_lingbotvlav2_eval \
-           rollout.model.model_path=./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt \
-           rollout.model.tokenizer_path=./Qwen3-VL-4B-Instruct \
-           rollout.model.lingbotvlav2.training_config_path=./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml \
-           rollout.model.lingbotvlav2.robot_config_path=./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml \
-           rollout.model.lingbotvlav2.stats_path=./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
+           env.eval.assets_path="${ROBOTWIN_PATH}"
 
-      Default placement uses 2 GPUs (``rollout: 0``, ``env: 1``) with ``total_num_envs: 2``. Keep LingbotVLA 1.0 and 2.0 in separate virtual environments because both install a ``lingbotvla`` package (see :doc:`../../examples/embodied/lingbotvlav2`).
+      The default placement runs eight rollout and eight environment workers on GPUs 0–7, one worker per GPU, so each GPU hosts 8 of the 64 environments; this fits 40 GB cards. The 64-seed results in :doc:`../../examples/embodied/lingbotvlav2` used four GPUs with 16 environments per worker, which you get by passing ``cluster.component_placement.rollout=0-3`` and ``cluster.component_placement.env=0-3``. Keep LingbotVLA 1.0 and 2.0 in separate virtual environments because both install a ``lingbotvla`` package.
 
       For an SFT checkpoint, follow :doc:`LingbotVLA 2.0 SFT <../../examples/embodied/sft_lingbotvlav2>`.
 
 .. note::
 
-   **Memory & full-seed coverage:** Default configs run ``total_num_envs: 128`` with ``use_fixed_reset_state_ids: True``, which evaluates ~128 of 150–320 task seeds. On memory-constrained hosts, lower ``env.eval.total_num_envs`` (or enable ``env.enable_offload: True`` and ``rollout.enable_offload: True``), and to cover all seeds set ``use_fixed_reset_state_ids: False`` with ``auto_reset: True`` and a larger ``max_steps_per_rollout_epoch`` (see :ref:`Evaluation Configuration <robotwin-eval-config>`).
+   **Memory & full-seed coverage:** Most default configs run ``total_num_envs: 128`` (``64`` for LingbotVLA 2.0), and ``use_fixed_reset_state_ids: True`` evaluates that many of the 150–320 task seeds.
+
+   - **Tight memory:** lower ``env.eval.total_num_envs``, or enable ``env.eval.enable_offload`` and ``rollout.enable_offload``.
+   - **Full seed coverage:** set ``use_fixed_reset_state_ids: False`` with ``auto_reset: True`` and a larger ``max_steps_per_rollout_epoch`` (see :ref:`Evaluation Configuration <robotwin-eval-config>`).
 
 On AMD ROCm, install with ``--platform amd`` and set ``planner_backend: mplib`` in the task config (see :ref:`Run on Different Hardware Backends <robotwin-hardware>`).
 
@@ -237,9 +237,7 @@ RLinf uses a 0.01 m camera near plane so SAPIEN 3.0.1 keeps gripper fingers visi
 
 .. dropdown:: Evaluation Configuration
 
-   RoboTwin evaluation draws from the pre-filtered **success seeds** in ``eval_seeds.json`` (150–320 seeds per task across 22 tasks) and reports ``eval/success_once``. On startup, RoboTwin shuffles the seeds and partitions them across env workers without overlap.
-
-   With fixed reset states, the number of seeds covered is set by ``env.eval.total_num_envs``. Set ``use_fixed_reset_state_ids: False`` so ``auto_reset`` rotates to subsequent seeds.
+   RoboTwin evaluation runs one trajectory per pre-filtered **success seed** in ``eval_seeds.json`` (150–320 seeds per task across 22 tasks) and reports ``eval/success_once``. On startup, ``success_seeds`` are shuffled and partitioned across env workers without overlap. With the default ``total_num_envs`` (``128``, or ``64`` for LingbotVLA 2.0), ``rollout_epoch: 1``, and ``use_fixed_reset_state_ids: True``, one epoch covers that many trajectories; set ``use_fixed_reset_state_ids: False`` so ``auto_reset`` rotates to subsequent seeds.
 
    **Seed counts and step limits**
 
@@ -275,9 +273,9 @@ RLinf uses a 0.01 m camera near plane so SAPIEN 3.0.1 keeps gripper fingers visi
    Match each model's training protocol for comparable results:
 
    - **OpenVLA-OFT (``demo_randomized``):** ``task_config.embodiment: [piper, piper, 0.6]``, ``center_crop: True`` (and ``rollout.model.center_crop: True``), domain randomization enabled, ``num_action_chunks: 25``, matching ``unnorm_key`` (such as ``place_empty_cup_1k``), ``implement_version: "official"``.
-   - **OpenPI π₀ / π₀.₅ (``demo_clean``):** ``task_config.embodiment: [aloha-agilex]``, ``center_crop: False``, ``collect_wrist_camera: true``, all ``task_config.domain_randomization`` fields ``false``, ``num_action_chunks: 50``, ``openpi.config_name: pi0_aloha_robotwin`` or ``pi05_aloha_robotwin``; set ``env.enable_offload: True`` and ``rollout.enable_offload: True`` to save GPU memory.
+   - **OpenPI π₀ / π₀.₅ (``demo_clean``):** ``task_config.embodiment: [aloha-agilex]``, ``center_crop: False``, ``collect_wrist_camera: true``, all ``task_config.domain_randomization`` fields ``false``, ``num_action_chunks: 50``, ``openpi.config_name: pi0_aloha_robotwin`` or ``pi05_aloha_robotwin``; set ``env.eval.enable_offload: True`` and ``rollout.enable_offload: True`` to save GPU memory.
    - **LingbotVLA 1.0:** set ``model_path``, ``tokenizer_path``, and ``rollout.model.lingbotvla.config_path``; ``num_action_chunks: 50``, ``max_episode_steps: 400``, ``use_custom_reward: False``.
-   - **LingbotVLA 2.0:** set paths in ``examples/embodiment/config/model/lingbotvlav2.yaml`` or via Hydra overrides; ``precision: bf16``, ``embodiment: [aloha-agilex]``, ``collect_wrist_camera: true``, ``num_action_chunks: 50``, ``max_episode_steps: 400``.
+   - **LingbotVLA 2.0:** set the model paths under ``rollout.model`` in the evaluation config or with Hydra overrides; use bf16 precision, the aloha-agilex embodiment, wrist cameras, 50-step action chunks, and 400 steps per episode. For a GRPO checkpoint, add ``rollout.model.add_value_head=false``.
 
    **Covering the full test set**
 
@@ -347,9 +345,9 @@ The terminal prints ``eval/success_once``; logs and videos go to ``logs/<timesta
    * - ``ROBOTWIN_PATH`` not found on import
      - Export ``ROBOTWIN_PATH`` to your RoboTwin checkout (``RLinf_support`` branch); ``rlinf eval`` adds it to ``PYTHONPATH`` when set.
    * - Startup failure or missing scenes
-     - Set ``env.eval.assets_path`` (or ``ROBOTWIN_ASSETS_PATH`` for LingbotVLA 2.0) to the parent directory of ``assets/``; for OpenVLA-OFT, also export ``ROBOT_PLATFORM=ALOHA``.
+     - Set ``env.eval.assets_path`` to the parent directory of ``assets/``; for OpenVLA-OFT, also export ``ROBOT_PLATFORM=ALOHA``.
    * - GPU out of memory
-     - Set ``env.enable_offload: True`` and ``rollout.enable_offload: True``, or lower ``env.eval.total_num_envs``.
+     - Set ``env.eval.enable_offload: True`` and ``rollout.enable_offload: True``, or lower ``env.eval.total_num_envs``.
    * - Incomplete seed coverage
      - Fixed reset states cover a subset of seeds. See :ref:`Evaluation Configuration <robotwin-eval-config>`.
    * - EGL rendering errors

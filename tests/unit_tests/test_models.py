@@ -6847,6 +6847,20 @@ def test_lingbotvlav2_replay_reproduces_the_sampled_sde_step():
     assert weight.grad is not None and torch.isfinite(weight.grad)
 
 
+def test_lingbotvlav2_eval_noise_is_independent_of_global_rng_and_advances():
+    from rlinf.models.embodiment.lingbotvlav2.utils import EvalNoiseSampler
+
+    first, second = EvalNoiseSampler(7), EvalNoiseSampler(7)
+    shape, device = (2, 50, 55), torch.device("cpu")
+    initial = first.sample(shape, device)
+    torch.randn(1000)
+    torch.testing.assert_close(initial, second.sample(shape, device), rtol=0, atol=0)
+    following = first.sample(shape, device)
+    assert not torch.equal(initial, following)
+    torch.testing.assert_close(following, second.sample(shape, device), rtol=0, atol=0)
+    assert not torch.equal(initial, EvalNoiseSampler(8).sample(shape, device))
+
+
 def test_lingbotvlav2_rl_trains_the_action_expert_but_not_its_routers():
     from rlinf.models.embodiment.lingbotvlav2.utils import is_rl_trainable
 
@@ -10170,6 +10184,194 @@ def test_prefix_eval_config_validates_without_actor(monkeypatch, config_name):
     del cfg.actor
     validate_embodied_cfg(cfg)
     assert isinstance(get_model(cfg.rollout.model), PrefixPolicy)
+
+
+def test_lingbotvlav2_grpo_smoke_config_composes(monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        validate_actor_fsdp,
+        validate_batch_shape,
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("REPO_PATH", str(root))
+    monkeypatch.setenv("ROBOTWIN_ASSETS_PATH", "/explicit/asset")
+    monkeypatch.setenv("LINGBOT_VLA_V2_PATH", "/explicit/lingbot-vla-v2")
+    with initialize_config_dir(
+        config_dir=str(root / "tests/e2e_tests/embodied"), version_base="1.1"
+    ):
+        cfg = compose(config_name="robotwin_grpo_lingbotvlav2")
+    OmegaConf.resolve(cfg)
+    assert cfg.algorithm.adv_type == "grpo" and cfg.algorithm.loss_type == "actor"
+    assert not cfg.actor.model.add_value_head
+    assert cfg.env.train.group_size == cfg.algorithm.group_size == 2
+    assert cfg.env.train.total_num_envs % cfg.algorithm.group_size == 0
+    assert (
+        cfg.actor.model.forward_micro_batch_size
+        == cfg.actor.micro_batch_size
+        == cfg.env.train.total_num_envs // 2
+    )
+    # Two ranks, one pipeline stage: neither pass may split a rollout worker's
+    # envs into chunks of unequal shape.
+    assert (
+        cfg.env.eval.total_num_envs // 2
+    ) % cfg.actor.model.forward_micro_batch_size == 0
+    validate_actor_fsdp(cfg.actor)
+    validate_batch_shape(
+        cfg,
+        EnvLayout(cfg.env.train, 2, "env.train"),
+        rollout_world_size=2,
+        actor_world_size=2,
+        stage_num=cfg.rollout.pipeline_stage_num,
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"actor.model.forward_micro_batch_size": 0}, "positive int"),
+        ({"actor.model.forward_micro_batch_size": -2}, "positive int"),
+        ({"actor.model.forward_micro_batch_size": 4}, "micro_batch_size"),
+        ({"rollout.model.forward_micro_batch_size": 1}, "rollout.model"),
+        (
+            {"actor.micro_batch_size": 3, "actor.model.forward_micro_batch_size": 3},
+            "envs per rollout worker",
+        ),
+        ({"env.train.total_num_envs": 5}, "positive multiple"),
+        ({"env.train.total_num_envs": 1}, "positive multiple"),
+        ({"actor.micro_batch_size": 0}, "positive int for actor.micro_batch_size"),
+        ({"actor.micro_batch_size": -2}, "positive int for actor.micro_batch_size"),
+        ({"actor.micro_batch_size": True}, "positive int for actor.micro_batch_size"),
+        ({"actor.global_batch_size": 3}, "divisible by the 2 actor workers"),
+        ({"actor.micro_batch_size": 8}, "multiple of actor.micro_batch_size"),
+    ],
+)
+def test_lingbotvlav2_rejects_invalid_batch_shapes(monkeypatch, overrides, message):
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        validate_batch_shape,
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("REPO_PATH", str(root))
+    monkeypatch.setenv("ROBOTWIN_ASSETS_PATH", "/explicit/asset")
+    monkeypatch.setenv("LINGBOT_VLA_V2_PATH", "/explicit/lingbot-vla-v2")
+    with initialize_config_dir(
+        config_dir=str(root / "tests/e2e_tests/embodied"), version_base="1.1"
+    ):
+        cfg = compose(
+            config_name="robotwin_grpo_lingbotvlav2",
+            overrides=[f"++{key}={value}" for key, value in overrides.items()],
+        )
+    OmegaConf.resolve(cfg)
+    with pytest.raises(ValueError, match=message):
+        validate_batch_shape(
+            cfg,
+            EnvLayout(cfg.env.train, 2, "env.train"),
+            rollout_world_size=2,
+            actor_world_size=2,
+            stage_num=cfg.rollout.pipeline_stage_num,
+        )
+
+
+@pytest.mark.parametrize(
+    ("step_a", "step_b", "global_batch_size", "message"),
+    [
+        (100, 100, 8, None),
+        (50, 100, 4, "split evenly into the 3 global batches"),
+    ],
+)
+def test_lingbotvlav2_batch_shape_checks_each_env_pool(
+    step_a, step_b, global_batch_size, message
+):
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        validate_batch_shape,
+    )
+
+    def env_cfg(steps):
+        return {
+            "env_type": "robotwin",
+            "total_num_envs": 4,
+            "group_size": 1,
+            "rollout_epoch": 1,
+            "max_steps_per_rollout_epoch": steps,
+            "max_episode_steps": steps,
+            "auto_reset": False,
+            "ignore_terminations": False,
+        }
+
+    # Two env formats put two pools of rows in front of the actor. Each global
+    # batch must take whole micro batches from each pool, not just in total.
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "micro_batch_size": 2,
+                "global_batch_size": global_batch_size,
+                "model": {
+                    "forward_micro_batch_size": 2,
+                    "num_action_chunks": 50,
+                },
+            },
+            "rollout": {"model": {"forward_micro_batch_size": 2}},
+            "env": {
+                "train": {
+                    "total_num_envs": 8,
+                    "envs": {"alpha": env_cfg(step_a), "beta": env_cfg(step_b)},
+                }
+            },
+        }
+    )
+    layout = EnvLayout(cfg.env.train, 2, "env.train")
+
+    def call():
+        validate_batch_shape(
+            cfg,
+            layout,
+            rollout_world_size=2,
+            actor_world_size=2,
+            stage_num=1,
+        )
+
+    if message is None:
+        call()
+    else:
+        with pytest.raises(ValueError, match=message):
+            call()
+
+
+def test_lingbotvlav2_names_the_placeholder_path_it_cannot_find(tmp_path):
+    from rlinf.models.embodiment.lingbotvlav2.utils import validate_model_config
+
+    required_paths = (
+        "model_path",
+        "tokenizer_path",
+        "lingbotvlav2.training_config_path",
+        "lingbotvlav2.robot_config_path",
+        "lingbotvlav2.stats_path",
+    )
+
+    config = OmegaConf.create(
+        {
+            "model_path": str(tmp_path),
+            "tokenizer_path": "/path/to/Qwen3-VL-4B-Instruct",
+            "is_lora": False,
+            "lingbotvlav2": {
+                "training_config_path": str(tmp_path),
+                "robot_config_path": str(tmp_path),
+                "stats_path": "",
+            },
+        }
+    )
+    with pytest.raises(FileNotFoundError, match="model.tokenizer_path"):
+        validate_model_config(config, torch.bfloat16, required_paths)
+    config.tokenizer_path = str(tmp_path)
+    with pytest.raises(FileNotFoundError, match="model.lingbotvlav2.stats_path"):
+        validate_model_config(config, torch.bfloat16, required_paths)
 
 
 def test_lingbotvlav2_sft_muon_optimizer_groups(monkeypatch):

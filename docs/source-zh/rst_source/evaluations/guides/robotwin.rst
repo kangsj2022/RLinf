@@ -170,24 +170,24 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
 
       **3. 启动评测**
 
+      评测配置默认指向下载步骤得到的模型文件与 ``.venv`` 下的 LingbotVLA 2.0 文件；文件在别处时覆盖 ``rollout.model``。将 ``env.eval.assets_path`` 指向 RoboTwin 仓库：
+
       .. code-block:: bash
 
          export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-         export ROBOTWIN_ASSETS_PATH="${ROBOTWIN_PATH}"
          rlinf eval robotwin_click_bell_lingbotvlav2_eval \
-           rollout.model.model_path=./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt \
-           rollout.model.tokenizer_path=./Qwen3-VL-4B-Instruct \
-           rollout.model.lingbotvlav2.training_config_path=./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml \
-           rollout.model.lingbotvlav2.robot_config_path=./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml \
-           rollout.model.lingbotvlav2.stats_path=./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
+           env.eval.assets_path="${ROBOTWIN_PATH}"
 
-      默认使用 2 张 GPU（``rollout: 0``、``env: 1``）与 ``total_num_envs: 2``。LingbotVLA 1.0 与 2.0 均安装 ``lingbotvla`` 包，须分别使用独立的虚拟环境（详见 :doc:`../../examples/embodied/lingbotvlav2`）。
+      默认部署在 GPU 0–7 上运行 8 个 rollout worker 与 8 个 env worker，每个 worker 占一张 GPU，因此每张 GPU 承载 64 个环境中的 8 个，40 GB 卡即可运行。:doc:`../../examples/embodied/lingbotvlav2` 中的 64 seed 结果使用 4 张卡、每卡 16 个环境，传入 ``cluster.component_placement.rollout=0-3`` 与 ``cluster.component_placement.env=0-3`` 即可复现。LingbotVLA 1.0 与 2.0 均安装 ``lingbotvla`` 包，须分别使用独立的虚拟环境。
 
       评测 SFT checkpoint，请参阅 :doc:`LingbotVLA 2.0 SFT <../../examples/embodied/sft_lingbotvlav2>`。
 
 .. note::
 
-   **显存与全种子覆盖：** 默认配置使用 ``total_num_envs: 128`` 与 ``use_fixed_reset_state_ids: True``，每轮约覆盖 150–320 条任务种子中的 128 条。内存或显存受限时可调小 ``env.eval.total_num_envs``\ （或开启 ``env.enable_offload: True`` 与 ``rollout.enable_offload: True``）；如需覆盖全部种子，将 ``use_fixed_reset_state_ids`` 设为 ``False`` 并配合 ``auto_reset: True`` 与更大的 ``max_steps_per_rollout_epoch``\ （详见 :ref:`评测配置详解 <robotwin-eval-config>`）。
+   **显存与全种子覆盖：** 多数默认配置使用 ``total_num_envs: 128``\ （LingbotVLA 2.0 为 ``64``\ ），``use_fixed_reset_state_ids: True`` 每轮评测对应数量的任务种子（每个任务 150–320 条）。
+
+   - **显存紧张：** 调小 ``env.eval.total_num_envs``\ ，或开启 ``env.eval.enable_offload`` 与 ``rollout.enable_offload``\ 。
+   - **覆盖全部种子：** 将 ``use_fixed_reset_state_ids: False`` 与 ``auto_reset: True`` 配合，并调大 ``max_steps_per_rollout_epoch``\ （详见 :ref:`评测配置详解 <robotwin-eval-config>`\ ）。
 
 在 AMD ROCm 上安装需加 ``--platform amd``，并在任务配置中设 ``planner_backend: mplib``\ （详见 :ref:`在不同硬件后端上运行 <robotwin-hardware>`）。
 
@@ -237,9 +237,7 @@ RLinf 默认使用 0.01 m 相机近裁剪面，避免 SAPIEN 3.0.1 在腕部视�
 
 .. dropdown:: 评测配置详解
 
-   RoboTwin 从 ``eval_seeds.json`` 的预筛选种子中抽取评测场景，并汇总 ``eval/success_once``\ 。文件覆盖 22 个任务，每个任务有 150–320 条种子。启动时先打乱种子，再无重叠地分给各 env worker。
-
-   固定 reset 状态时，覆盖的种子数由 ``env.eval.total_num_envs`` 决定。将 ``use_fixed_reset_state_ids`` 设为 ``False`` 后，``auto_reset`` 会切换到后续种子。
+   RoboTwin 评测对 ``eval_seeds.json`` 中预筛选的 **success seeds**\ （22 个任务，每任务 150–320 条种子）各跑一条轨迹，汇总 ``eval/success_once``。启动时全局打乱种子并按 worker 无重叠切分。默认配置（``total_num_envs: 128``，LingbotVLA 2.0 为 ``64``；``rollout_epoch: 1``、``use_fixed_reset_state_ids: True``）每轮评测对应数量的轨迹；设置 ``use_fixed_reset_state_ids: False`` 可在 ``auto_reset`` 时自动切换后续种子。
 
    **示例任务种子数与步数上限**
 
@@ -275,9 +273,9 @@ RLinf 默认使用 0.01 m 相机近裁剪面，避免 SAPIEN 3.0.1 在腕部视�
    评测设置须与各模型的训练协议一致，否则结果不可比：
 
    - **OpenVLA-OFT（``demo_randomized``）：** ``task_config.embodiment: [piper, piper, 0.6]``、``center_crop: True``\ （及 ``rollout.model.center_crop: True``）、保持域随机化开启、``num_action_chunks: 25``、匹配 SFT 的 ``unnorm_key``\ （如 ``place_empty_cup_1k``）、``implement_version: "official"``。
-   - **OpenPI π₀ / π₀.₅（``demo_clean``）：** ``task_config.embodiment: [aloha-agilex]``、``center_crop: False``、``collect_wrist_camera: true``、关闭全部 ``task_config.domain_randomization``、``num_action_chunks: 50``、``openpi.config_name: pi0_aloha_robotwin`` 或 ``pi05_aloha_robotwin``；建议开启 ``env.enable_offload: True`` 与 ``rollout.enable_offload: True`` 降低显存。
+   - **OpenPI π₀ / π₀.₅（``demo_clean``）：** ``task_config.embodiment: [aloha-agilex]``、``center_crop: False``、``collect_wrist_camera: true``、关闭全部 ``task_config.domain_randomization``、``num_action_chunks: 50``、``openpi.config_name: pi0_aloha_robotwin`` 或 ``pi05_aloha_robotwin``；建议开启 ``env.eval.enable_offload: True`` 与 ``rollout.enable_offload: True`` 降低显存。
    - **LingbotVLA 1.0：** 配置 ``model_path``、``tokenizer_path`` 与 ``rollout.model.lingbotvla.config_path``；``num_action_chunks: 50``、``max_episode_steps: 400``、``use_custom_reward: False``。
-   - **LingbotVLA 2.0：** 在 ``examples/embodiment/config/model/lingbotvlav2.yaml`` 或 Hydra 参数中填写路径；``precision: bf16``、``embodiment: [aloha-agilex]``、``collect_wrist_camera: true``、``num_action_chunks: 50``、``max_episode_steps: 400``。
+   - **LingbotVLA 2.0：** 在评测配置的 ``rollout.model`` 或 Hydra 参数中填写模型路径；使用 bf16 精度、aloha-agilex 构型、腕部相机、50 步动作块，每条轨迹最多 400 步。评测 GRPO checkpoint 时加 ``rollout.model.add_value_head=false``\ 。
 
    **覆盖完整测试集**
 
@@ -347,9 +345,9 @@ RLinf 默认使用 0.01 m 相机近裁剪面，避免 SAPIEN 3.0.1 在腕部视�
    * - 导入时找不到 ``ROBOTWIN_PATH``
      - 将 ``ROBOTWIN_PATH`` 导出为 RoboTwin 仓库根目录（``RLinf_support`` 分支）；``rlinf eval`` 仅在该变量已设置时将其加入 ``PYTHONPATH``。
    * - 启动失败或场景缺失
-     - 将 ``env.eval.assets_path``\ （LingbotVLA 2.0 使用 ``ROBOTWIN_ASSETS_PATH``）指向 ``assets/`` 的父目录；OpenVLA-OFT 还须导出 ``ROBOT_PLATFORM=ALOHA``。
+     - 将 ``env.eval.assets_path`` 指向 ``assets/`` 的父目录；OpenVLA-OFT 还须导出 ``ROBOT_PLATFORM=ALOHA``。
    * - GPU 显存不足
-     - 在 YAML 中开启 ``env.enable_offload: True`` 与 ``rollout.enable_offload: True``，或调小 ``env.eval.total_num_envs``。
+     - 在 YAML 中开启 ``env.eval.enable_offload: True`` 与 ``rollout.enable_offload: True``，或调小 ``env.eval.total_num_envs``。
    * - 种子覆盖不完整
      - 固定 reset 状态时只覆盖部分种子。切换种子的方法见 :ref:`评测配置详解 <robotwin-eval-config>`。
    * - EGL 渲染报错
